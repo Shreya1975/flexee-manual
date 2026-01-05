@@ -30,6 +30,9 @@ import {
 import {
   Bold,
   Italic,
+  List,
+  ListOrdered,
+  Table,
   Type,
   FileCode,
   BookOpen,
@@ -182,33 +185,16 @@ const handleEnter = (e: React.KeyboardEvent<HTMLDivElement>) => {
 
   const range = sel.getRangeAt(0);
 
-  // Create a new paragraph block
-  const newP = document.createElement("p");
-  newP.innerHTML = "<br>";
+  const br = document.createElement("br");
+  range.insertNode(br);
 
-  // Insert it after the current block
-  const currentNode =
-    range.startContainer.nodeType === 3
-      ? range.startContainer.parentElement
-      : (range.startContainer as HTMLElement);
+  range.setStartAfter(br);
+  range.setEndAfter(br);
 
-  let parentBlock = currentNode;
-  while (parentBlock && parentBlock !== e.currentTarget) {
-    if (["P", "DIV", "H1", "H2"].includes(parentBlock.nodeName)) break;
-    parentBlock = parentBlock.parentElement as HTMLElement;
-  }
+  sel.removeAllRanges();
+  sel.addRange(range);
 
-  if (parentBlock && parentBlock.parentNode) {
-    parentBlock.parentNode.insertBefore(newP, parentBlock.nextSibling);
-
-    // Move cursor into the new paragraph
-    const newRange = document.createRange();
-    newRange.setStart(newP, 0);
-    newRange.collapse(true);
-
-    sel.removeAllRanges();
-    sel.addRange(newRange);
-  }
+  
 };
 
 
@@ -244,6 +230,9 @@ const [undoVisible, setUndoVisible] = useState(false);
   const [showChat, setShowChat] = useState<boolean>(false);
   const [showAuditor, setShowAuditor] = useState<boolean>(false);
   const editorRef = useRef<HTMLDivElement | null>(null);
+  const undoStackRef = useRef<string[]>([]);
+const isUndoingRef = useRef(false);
+
 
   const applyBlockTag = (tag: "H1" | "H2" | "P") => {
     const selection = window.getSelection();
@@ -282,6 +271,47 @@ const [undoVisible, setUndoVisible] = useState(false);
     selection.removeAllRanges();
     selection.addRange(newRange);
   };
+  const insertTable = (rows = 3, cols = 3) => {
+  if (!editorRef.current) return;
+
+  editorRef.current.focus();
+
+  const table = document.createElement("table");
+  table.style.borderCollapse = "collapse";
+  table.style.width = "100%";
+
+  for (let r = 0; r < rows; r++) {
+    const tr = document.createElement("tr");
+
+    for (let c = 0; c < cols; c++) {
+      const td = document.createElement("td");
+      td.textContent = " ";
+      td.style.border = "1px solid #ccc";
+      td.style.padding = "6px";
+      tr.appendChild(td);
+    }
+
+    table.appendChild(tr);
+  }
+
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return;
+
+  const range = sel.getRangeAt(0);
+  range.deleteContents();
+  range.insertNode(table);
+
+  // Move cursor into first cell
+  const firstCell = table.querySelector("td");
+  if (firstCell) {
+    const newRange = document.createRange();
+    newRange.selectNodeContents(firstCell);
+    newRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(newRange);
+  }
+};
+
 
   const sourceRef = useRef<HTMLTextAreaElement | null>(null);
   // AI State
@@ -301,6 +331,7 @@ const [undoVisible, setUndoVisible] = useState(false);
 >([]);
 
 const [selectedCorrections, setSelectedCorrections] = useState<Set<number>>(new Set());
+const [fixesApplied, setFixesApplied] = useState(false);
 const toggleCorrection = (index: number) => {
   setSelectedCorrections(prev => {
     const updated = new Set(prev);
@@ -309,12 +340,16 @@ const toggleCorrection = (index: number) => {
     return updated;
   });
 };
-
 const toggleSelectAll = () => {
-  if (selectedCorrections.size === corrections.length) {
+  const allIndexes = corrections.map((_, i) => i);
+
+  // Select All
+  if (selectedCorrections.size !== corrections.length) {
+    setSelectedCorrections(new Set(allIndexes));
+  } 
+  else {
+    // Unselect All
     setSelectedCorrections(new Set());
-  } else {
-    setSelectedCorrections(new Set(corrections.map((_, i) => i)));
   }
 };
 
@@ -571,6 +606,20 @@ if (grammarActive) return;
 
     const el = e.currentTarget as HTMLDivElement;
     let html = el.innerHTML;
+
+    // Save state for undo (avoid duplicates)
+if (!isUndoingRef.current) {
+  const last = undoStackRef.current[undoStackRef.current.length - 1];
+  if (last !== html) {
+    undoStackRef.current.push(html);
+
+    // Limit undo history (important!)
+    if (undoStackRef.current.length > 50) {
+      undoStackRef.current.shift();
+    }
+  }
+}
+
     
     // Save cursor position for bidi sanitization
     const cursorPos = saveCursorPosition(el);
@@ -599,31 +648,43 @@ if (grammarActive) return;
     // Debounce the update to Firestore
     debouncedUpdate(html, activePageId);
   };
+const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+  if (role !== "admin") return;
 
-  // --- Handle paste events to prevent bidi injection ---
-  const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
-    if (role !== 'admin') return;
-    
-    e.preventDefault();
-    const paste = e.clipboardData.getData('text/plain');
-    const clean = sanitizeBidi(paste);
-    
-    // Insert cleaned text at cursor
-    const selection = window.getSelection();
-    if (selection?.rangeCount) {
-      const range = selection.getRangeAt(0);
-      range.deleteContents();
-      range.insertNode(document.createTextNode(clean));
-      range.collapse(false);
-      selection.removeAllRanges();
-      selection.addRange(range);
-      
-      // Trigger input event to save
-      if (editorRef.current) {
-        handleInput({ currentTarget: editorRef.current } as any);
-      }
+  e.preventDefault();
+
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return;
+
+  const range = sel.getRangeAt(0);
+  range.deleteContents();
+
+  // Get plain text from clipboard
+  const text = e.clipboardData.getData("text/plain");
+  const cleanText = sanitizeBidi(text);
+
+  // 🔥 VERY IMPORTANT CHANGE
+  // Split on EVERY line break
+  const lines = cleanText.split(/\r?\n/);
+
+  const fragment = document.createDocumentFragment();
+
+  lines.forEach((line) => {
+    if (line.trim() === "") {
+      // Empty line → spacing
+      fragment.appendChild(document.createElement("br"));
+    } else {
+      const p = document.createElement("p");
+      p.textContent = line;
+      fragment.appendChild(p);
     }
-  };
+  });
+
+  range.insertNode(fragment);
+
+  // Move cursor to end of pasted content
+  sel.collapseToEnd();
+};
 
   // --- Focus handler to restore cursor if needed ---
   const handleEditorFocus = () => {
@@ -644,6 +705,32 @@ if (grammarActive) return;
       }
     }
   };
+
+  const handleUndo = () => {
+  if (!editorRef.current) return;
+  if (undoStackRef.current.length < 2) return;
+
+  isUndoingRef.current = true;
+
+  // Remove current state
+  undoStackRef.current.pop();
+
+  // Restore previous state
+  const previous = undoStackRef.current[undoStackRef.current.length - 1];
+  editorRef.current.innerHTML = previous;
+
+  // Move cursor to end safely
+  const range = document.createRange();
+  range.selectNodeContents(editorRef.current);
+  range.collapse(false);
+
+  const sel = window.getSelection();
+  sel?.removeAllRanges();
+  sel?.addRange(range);
+
+  isUndoingRef.current = false;
+};
+
   // --- Document tab actions ---
 
 const handleAddPage = async () => {
@@ -1271,45 +1358,35 @@ const highlightOriginalErrors = () => {
 
   // 6. Restore cursor in the next animation frame
   safeRestoreCursor(editorRef.current, caret);
-};
-
-const applyCorrections = () => {
-  // 1. Don't run while typing
-  if (typingRef.current) return;
-
-  // 2. Editor must exist
+};const applyCorrections = () => {
   if (!editorRef.current) return;
 
-  // 3. Save cursor before modifying HTML
   const caret = saveCursorPosition(editorRef.current);
-
   let html = editorRef.current.innerHTML;
 
   selectedCorrections.forEach((idx) => {
     const { original, corrected } = corrections[idx];
     if (!original || !corrected) return;
 
-    // Escape special characters for regex
     const safeOriginal = original.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-    // Match grammar error span containing the original text
     const regex = new RegExp(
-      `<span[^>]*class=["']grammar-error["'][^>]*>${safeOriginal}</span>`,
+      `<span[^>]*grammar-error[^>]*>${safeOriginal}</span>`,
       "g"
     );
 
     html = html.replace(
       regex,
-      `<span class="grammar-fixed" style="background-color:#ccffcc;color:green;">${corrected}</span>`
+      `<span class="grammar-fixed" style="background:#ccffcc;color:green;">${corrected}</span>`
     );
   });
-editorRef.current.innerHTML = html;
+
+  editorRef.current.innerHTML = html;
   safeRestoreCursor(editorRef.current, caret);
-  debouncedUpdate(html, activePageId);
 
-  alert("Selected grammar corrections applied!");
+  setFixesApplied(true);   // ⭐ required for keeping highlight logic correct
+  alert("All selected fixes applied!");
 };
-
 
 useEffect(() => {
   if (!editorRef.current) return;
@@ -1322,31 +1399,33 @@ useEffect(() => {
   }
   // eslint-disable-next-line react-hooks/exhaustive-deps
 }, [corrections]);
-
 useEffect(() => {
   const handleClickOutside = (event: MouseEvent) => {
     if (!editorRef.current) return;
 
     const editorEl = editorRef.current;
 
-    // 🔹 Click INSIDE editor → do nothing
+    // If click is inside editor — do nothing
     if (editorEl.contains(event.target as Node)) return;
 
+    // 🚫 BEFORE APPLY FIXES → DO NOT REMOVE ANY HIGHLIGHTS
+    if (!fixesApplied) return;
+
+    // ✅ AFTER APPLY FIXES → NOW REMOVE HIGHLIGHTS
     let html = editorEl.innerHTML;
 
-    // Remove RED "grammar-error" spans
+    // Remove red highlights
     html = html.replace(
       /<span[^>]*class=["']grammar-error["'][^>]*>(.*?)<\/span>/g,
       "$1"
     );
 
-    // Remove GREEN "grammar-fixed" spans
+    // Remove green highlights
     html = html.replace(
       /<span[^>]*class=["']grammar-fixed["'][^>]*>(.*?)<\/span>/g,
       "$1"
     );
 
-    // Update only if something changed
     if (html !== editorEl.innerHTML) {
       const caret = saveCursorPosition(editorEl);
       editorEl.innerHTML = html;
@@ -1356,7 +1435,8 @@ useEffect(() => {
 
   document.addEventListener("click", handleClickOutside);
   return () => document.removeEventListener("click", handleClickOutside);
-}, []);
+}, [fixesApplied]);
+
 
   // Resizing state
   const [topHeight, setTopHeight] = useState(280); // Initial height for audit type section
@@ -1400,6 +1480,17 @@ useEffect(() => {
       };
     }
   }, [isDragging]);  // ---------------------------------------------------------------
+useEffect(() => {
+  const onKeyDown = (e: KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      handleUndo();
+    }
+  };
+
+  document.addEventListener("keydown", onKeyDown);
+  return () => document.removeEventListener("keydown", onKeyDown);
+}, []);
 
   return (
     <div className="flex flex-col h-screen font-sans relative" style={{ background: "var(--bg)", color: "var(--text)" }}>
@@ -1709,19 +1800,19 @@ useEffect(() => {
         )}
 
         {/* NON-GRAMMAR OUTPUT (Consistency + Code Review) */}
-        {auditType !== "grammar" && auditResults.length > 0 && (
-          <div className="space-y-3">
-            {/* SHOW DOWNLOAD BUTTON FOR CODE REVIEW */}
-            {auditType === "code" && (
-              <div className="flex justify-end mb-2">
-                <button
-                  onClick={handleDownloadAuditReport}
-                  className="px-3 py-1.5 bg-indigo-600 text-white rounded text-xs hover:bg-indigo-700"
-                >
-                  Download
-                </button>
-              </div>
-            )}
+       {auditType !== "grammar" && auditResults.length > 0 && (
+  <div className="space-y-3">
+
+    {/* Download button for BOTH consistency + code */}
+    <div className="flex justify-end mb-2">
+      <button
+        onClick={handleDownloadAuditReport}
+        className="px-3 py-1.5 bg-indigo-600 text-white rounded text-xs hover:bg-indigo-700"
+      >
+        Download
+      </button>
+    </div>
+
 
             {auditResults.map((res, idx) => (
               <div
@@ -1736,7 +1827,14 @@ useEffect(() => {
 
         {/* GRAMMAR MODE OUTPUT */}
         {auditType === "grammar" && corrections.length > 0 && (
-          <div className="space-y-3 mt-4">
+          <div className="flex flex-col h-full mt-4">
+            <div className="flex-shrink-0 mb-2">
+      {/* Select All + Apply Fixes + Download (your existing code here) */}
+    </div>
+
+    {/* scrolling section */}
+    <div className="flex-1 overflow-y-auto space-y-3 pr-2">
+
             {corrections.map((pair, idx) => (
               <div
                 key={idx}
@@ -1764,6 +1862,7 @@ useEffect(() => {
               </div>
             ))}
           </div>
+           </div>
         )}
       </div>
     </div>
@@ -1843,6 +1942,33 @@ useEffect(() => {
                   icon={Italic}
                   title="Italic"
                 />
+                {/* Bullet List */}
+  <ToolbarButton
+    onClick={() => {
+      if (editorRef.current) editorRef.current.focus();
+      document.execCommand("insertUnorderedList");
+    }}
+    icon={List}
+    title="Bullet List"
+  />
+
+  {/* Numbered List */}
+  <ToolbarButton
+    onClick={() => {
+      if (editorRef.current) editorRef.current.focus();
+      document.execCommand("insertOrderedList");
+    }}
+    icon={ListOrdered}
+    title="Numbered List"
+  />
+
+  {/* Insert Table */}
+  <ToolbarButton
+    onClick={() => insertTable(3, 3)}
+    icon={Table}
+    title="Insert Table"
+  />
+
               </div>
               <div className="ml-auto text-xs text-slate-400 px-2 font-mono">
                 ADMIN EDITOR VIEW
@@ -2123,6 +2249,24 @@ useEffect(() => {
   .editor-content p {
     font-size: 1rem !important;
     margin-bottom: 0.6rem !important;
+  
+  .editor-content table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 10px 0;
+}
+
+.editor-content td,
+.editor-content th {
+  border: 1px solid #cbd5e1;
+  padding: 6px;
+  min-width: 80px;
+}
+
+.editor-content tr:nth-child(even) {
+  background-color: #f8fafc;
+}
+
   }
 `}
         </style>
@@ -2202,4 +2346,4 @@ useEffect(() => {
   );
 };
 
-export default App;  
+export default App;   
